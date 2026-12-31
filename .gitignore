@@ -1,0 +1,36 @@
+# Build outputs
+bin/
+obj/
+Release/
+*.dll
+*.exe
+*.pdb
+*.obj
+*.lib
+*.exp
+__pycache__/
+*.py[cod]
+
+# IDE
+.vs/
+.vscode/
+
+# Test audio and reference texts (local-only, not part of the public repo)
+test/*.wav
+test_voice_records/
+
+# Extra publish candidates are rebuildable; Release/ is the canonical output.
+Release_*/
+
+# Dev log dumps written by tools scripts (regenerable, local-only).
+tools/*.txt
+
+# Agent local config.
+.devin/
+
+# Local model weights are large; see models/README.md for sources and setup.
+/models/*
+!/models/README.md
+
+# Native tinyasr engine build output (regenerate with tools/build_tinyasr.ps1).
+native/

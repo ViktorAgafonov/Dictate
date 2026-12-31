@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Dictate</RootNamespace>
+    <AssemblyName>Dictate</AssemblyName>
+    <StartupObject>Dictate.Program</StartupObject>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <Version>0.1.0</Version>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="Hardcodet.NotifyIcon.Wpf" Version="1.1.0" />
+    <PackageReference Include="System.Drawing.Common" Version="8.0.10" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Dictate.Core\Dictate.Core.csproj" />
+    <ProjectReference Include="..\Dictate.Backend.Cpu\Dictate.Backend.Cpu.csproj" />
+  </ItemGroup>
+
+  <!-- The package ships the native TinyASR engine only; model weights (community
+       GigaAM-v4 INT8 + the TinyASR pack) download on first use into the model root. -->
+  <ItemGroup>
+    <None Include="..\..\native\tinyasr\tinyasr.dll"
+          Link="tinyasr.dll"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
+          ExcludeFromSingleFile="true" Condition="Exists('..\..\native\tinyasr\tinyasr.dll')" />
+  </ItemGroup>
+
+</Project>
