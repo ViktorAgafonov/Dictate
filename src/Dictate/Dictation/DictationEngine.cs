@@ -86,6 +86,7 @@ public sealed class DictationEngine : IDisposable
 
     private ITranscriptionBackend? _transcriber;
     private Task<ITranscriptionBackend>? _ensureTask;
+    private string? _ensureKey; // settings snapshot _ensureTask was created for
     private BlockingCollection<TranscriptionWork>? _phraseQueue;
     private Thread? _worker;
     private int _stopRequested;
@@ -95,8 +96,24 @@ public sealed class DictationEngine : IDisposable
     public event Action<float>? Level;
     public event Action? Stopped;
 
+    /// <summary>
+    /// Fires during a first-run model download: (fileName, percent 0-100). Throttled
+    /// to ~2%-steps or file switches so the UI progress bar can consume it directly.
+    /// </summary>
+    public event Action<string, int>? ModelDownloadProgress;
+
     public bool IsRunning { get; private set; }
     public ITranscriptionBackend? Transcriber => _transcriber;
+
+    /// <summary>True while a first-run model download/load task is in flight.</summary>
+    public bool IsModelInitializing
+    {
+        get
+        {
+            lock (_ensureLock)
+                return _transcriber == null && _ensureTask != null && !_ensureTask.IsCompleted;
+        }
+    }
 
     public DictationEngine(AppSettings settings, Action<string>? log = null)
     {
@@ -105,20 +122,33 @@ public sealed class DictationEngine : IDisposable
         _preBuffer = new float[PreRollSamples(settings.PreRollMs)];
     }
 
-    /// <summary>Applies new settings; disposes the transcriber when the model or device changed.</summary>
+    /// <summary>
+    /// Applies new settings; resets the transcriber (and any in-flight init task)
+    /// when the model, device or language changed. Callers mutate the shared
+    /// AppSettings object in place, so the change check compares the NEW settings
+    /// against the transcriber's own properties and the in-flight task's captured
+    /// key — never against the (same) previous settings object.
+    /// </summary>
     public void Configure(AppSettings settings)
     {
         bool changed = false;
         try
         {
-            changed = _transcriber != null &&
-                (!string.Equals(_transcriber.ModelId, CanonicalModelId(settings.Model), StringComparison.OrdinalIgnoreCase) ||
-                 _transcriber.RequestedDevice != ParseDevice(settings.Device) ||
-                 _transcriber.Language != NormalizeLanguage(settings.Language));
+            string newModel = CanonicalModelId(settings.Model);
+            AsrDevice newDevice = ParseDevice(settings.Device);
+            string? newLanguage = NormalizeLanguage(settings.Language);
+            changed = (_transcriber != null &&
+                (!string.Equals(_transcriber.ModelId, newModel, StringComparison.OrdinalIgnoreCase) ||
+                 _transcriber.RequestedDevice != newDevice ||
+                 _transcriber.Language != newLanguage)) ||
+                // Drop an in-flight download task for a previous selection too:
+                // keeping it would cache a backend for the old model once it finishes.
+                (_ensureTask != null && !_ensureTask.IsCompleted &&
+                 !string.Equals(_ensureKey, EnsureKey(newModel, newDevice, newLanguage), StringComparison.Ordinal));
         }
         catch
         {
-            // unknown model name: keep what we have
+            // unknown model/device name: keep what we have
         }
         _settings = settings;
         // VAD parameters (threshold / silence / phrase lengths) are read live by
@@ -136,9 +166,14 @@ public sealed class DictationEngine : IDisposable
                 _transcriber?.Dispose();
                 _transcriber = null;
                 _ensureTask = null;
+                _ensureKey = null;
             }
         }
     }
+
+    /// <summary>Identity of the settings snapshot an init task was created for.</summary>
+    private static string EnsureKey(string model, AsrDevice device, string? language) =>
+        $"{model}|{device}|{language ?? "auto"}";
 
     public static (int Index, string Name)[] GetMics()
     {
@@ -268,37 +303,75 @@ public sealed class DictationEngine : IDisposable
 
     private Task<ITranscriptionBackend> CreateTranscriberTask()
     {
-        Task<ITranscriptionBackend> t = null!;
-        t = Task.Run(() =>
+        // Snapshot settings: Configure() drops the task reference on a model
+        // switch but cannot stop the in-flight task, so completion re-checks
+        // that the selection still matches before caching the backend.
+        AsrDevice device = ParseDevice(_settings.Device);
+        string model = _settings.Model;
+        var language = NormalizeLanguage(_settings.Language);
+        string ensureKey = EnsureKey(CanonicalModelId(model), device, language);
+
+        Task<ITranscriptionBackend> t;
+        // Assign under the same lock that guards the task's stale check: the task
+        // thread blocks on _ensureLock until the fields are in place, so it can
+        // never complete against a stale _ensureKey. (EnsureTranscriberAsync
+        // already holds this lock; Monitor is reentrant. The caller never waits
+        // on the task while holding the lock, so no deadlock.)
+        lock (_ensureLock)
         {
-            AsrDevice device = ParseDevice(_settings.Device);
-
-            var language = NormalizeLanguage(_settings.Language);
-            _log($"ASR init: model={_settings.Model} device={device} lang={language ?? "auto"}");
-
-            // First-run model download: log progress (also shown in the UI status
-            // line). The callback fires per 64 KB chunk, so log only on a new
-            // 10%-step or a file switch.
-            string lastFile = "";
-            int lastPct = -1;
-            var tr = TranscriptionBackendFactory.Create(_settings.Model, device.ToString(), language, _log,
-                (name, pct, _) =>
-                {
-                    if (pct < 0 || pct % 10 != 0 || (name == lastFile && pct == lastPct))
-                        return;
-                    lastFile = name;
-                    lastPct = pct;
-                    _log($"  {name}: {pct}%");
-                });
-
-            lock (_ensureLock)
+            t = Task.Run(() =>
             {
-                _transcriber = tr;
-            }
-            _log($"ASR ready (ep={tr.EpUsed}).");
-            return tr;
-        });
-        _ensureTask = t;
+                _log($"ASR init: model={model} device={device} lang={language ?? "auto"}");
+
+                // First-run model download: log progress (also shown in the UI status
+                // line) and forward it to ModelDownloadProgress for the UI progress
+                // bar. The callback fires per 64 KB chunk: log on 10%-steps, forward
+                // to the UI on 2%-steps or a file switch.
+                string lastFile = "";
+                int lastPct = -1;
+                string lastUiFile = "";
+                int lastUiPct = -100;
+                var tr = TranscriptionBackendFactory.Create(model, device.ToString(), language, _log,
+                    (name, pct, _) =>
+                    {
+                        if (pct >= 0 && (name != lastUiFile || pct - lastUiPct >= 2))
+                        {
+                            lastUiFile = name;
+                            lastUiPct = pct;
+                            ModelDownloadProgress?.Invoke(name, pct);
+                        }
+                        if (pct < 0 || pct % 10 != 0 || (name == lastFile && pct == lastPct))
+                            return;
+                        lastFile = name;
+                        lastPct = pct;
+                        _log($"  {name}: {pct}%");
+                    });
+
+                bool stale;
+                lock (_ensureLock)
+                {
+                    stale = !string.Equals(_ensureKey, ensureKey, StringComparison.Ordinal);
+                    if (!stale)
+                    {
+                        _transcriber?.Dispose(); // replace a backend cached by an earlier task
+                        _transcriber = tr;
+                    }
+                }
+                if (stale)
+                {
+                    // A different selection was made while this one downloaded/loaded:
+                    // do not cache it, let the caller retry for the current selection.
+                    tr.Dispose();
+                    _log($"ASR init aborted: settings changed during initialization (now {_settings.Model}).");
+                    throw new OperationCanceledException(
+                        $"Settings changed during initialization (now: {_settings.Model}).");
+                }
+                _log($"ASR ready (ep={tr.EpUsed}).");
+                return tr;
+            });
+            _ensureTask = t;
+            _ensureKey = ensureKey;
+        }
         // Clear only this failed task. A later caller can then retry, while a
         // concurrent EnsureTranscriberAsync shares the in-flight initialization.
         _ = t.ContinueWith(completed =>
@@ -858,6 +931,7 @@ public sealed class DictationEngine : IDisposable
             _transcriber?.Dispose();
             _transcriber = null;
             _ensureTask = null;
+            _ensureKey = null;
         }
     }
 }

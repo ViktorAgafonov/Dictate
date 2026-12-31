@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -13,6 +14,14 @@ namespace Dictate.Asr;
 public static class ModelFiles
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(60) };
+
+    // Serializes concurrent downloads of the same destination. An orphaned
+    // first-run task (settings changed mid-download) can still be running when
+    // a retry starts; without the gate both would write the same .part file.
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> DestGates = new(StringComparer.OrdinalIgnoreCase);
+
+    private static SemaphoreSlim GateFor(string dest) =>
+        DestGates.GetOrAdd(dest, _ => new SemaphoreSlim(1, 1));
 
     /// <summary>App data directory (%LOCALAPPDATA%\Dictate): settings, logs, transcripts.</summary>
     public static string AppDataDir => Path.Combine(
@@ -35,21 +44,32 @@ public static class ModelFiles
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
         string url = $"https://huggingface.co/{repo}/resolve/main/{file}";
         const int attempts = 3;
-        for (int attempt = 1; ; attempt++)
+        SemaphoreSlim gate = GateFor(dest);
+        gate.Wait();
+        try
         {
-            try
-            {
-                DownloadOnce(url, dest, log, progress);
-                if (sha256 is not null)
-                    VerifySha256(dest, sha256, file);
+            if (SkipExisting(dest, log, file)) // finished by a concurrent task while we waited
                 return;
-            }
-            catch (Exception ex) when (attempt < attempts)
+            for (int attempt = 1; ; attempt++)
             {
-                int delay = attempt * 5;
-                log?.Invoke($"  {file}: attempt {attempt} failed ({ex.Message}); retrying in {delay}s...");
-                Thread.Sleep(delay * 1000);
+                try
+                {
+                    DownloadOnce(url, dest, log, progress);
+                    if (sha256 is not null)
+                        VerifySha256(dest, sha256, file);
+                    return;
+                }
+                catch (Exception ex) when (attempt < attempts)
+                {
+                    int delay = attempt * 5;
+                    log?.Invoke($"  {file}: attempt {attempt} failed ({ex.Message}); retrying in {delay}s...");
+                    Thread.Sleep(delay * 1000);
+                }
             }
+        }
+        finally
+        {
+            gate.Release();
         }
     }
 
@@ -62,8 +82,12 @@ public static class ModelFiles
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
         string gzPart = dest + ".gz.part";
         string outPart = dest + ".part";
+        SemaphoreSlim gate = GateFor(dest);
+        gate.Wait();
         try
         {
+            if (SkipExisting(dest, log, file)) // finished by a concurrent task while we waited
+                return;
             DownloadOnce($"https://huggingface.co/{repo}/resolve/main/{file}", gzPart, log, progress);
             using (var compressed = File.OpenRead(gzPart))
             using (var target = File.Create(outPart))
@@ -78,6 +102,7 @@ public static class ModelFiles
         {
             TryDelete(gzPart);
             TryDelete(outPart);
+            gate.Release();
         }
     }
 
@@ -101,7 +126,11 @@ public static class ModelFiles
 
     private static void DownloadOnce(string url, string dest, Action<string>? log, Action<string, int, int>? progress)
     {
-        using var resp = Http.GetAsync(url).GetAwaiter().GetResult();
+        // ResponseHeadersRead is essential: the default (ResponseContentRead)
+        // buffers the whole body into memory before returning, so the progress
+        // callback only fired after the download finished — the UI progress bar
+        // appeared dead (0% for minutes, then a 0→100% jump).
+        using var resp = Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
         resp.EnsureSuccessStatusCode();
         long total = resp.Content.Headers.ContentLength ?? -1;
 

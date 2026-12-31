@@ -63,6 +63,7 @@ jobs:
           $sha = ((Get-Content sha256.txt -Raw).Trim() -replace '^SHA256 \([^)]+\):\s*', '')
           $body = "Minimal package: Dictate.exe + tinyasr.dll (Windows 10/11 x64). `n" +
             "Model weights are NOT in the package: GigaAM-v4 INT8 (~231 MiB) and TinyASR " +
-            "(~39 MiB) download on first run into %LOCALAPPDATA%\Dictate\models. `n`n" +
+            "(~39 MiB) download into %LOCALAPPDATA%\Dictate\models. The app shows the model " +
+            "download status and progress: use the 'Download model' button or start dictation. `n`n" +
             "SHA-256 (Dictate-win-x64.zip): $sha"
           gh release create $env:TAG Dictate-win-x64.zip sha256.txt --title "Dictate $env:TAG" --notes $body

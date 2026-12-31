@@ -76,6 +76,7 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
                 <TextBlock Grid.Row="0" Grid.Column="0" Text="Модель:" VerticalAlignment="Center" Margin="0,0,6,0"/>
@@ -91,6 +92,16 @@
                 <Button x:Name="StopButton" Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Content="Стоп"
                         Margin="8,8,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" Width="100" IsEnabled="False"
                         Click="StopButton_Click"/>
+
+                <!-- Model download status: first-run weights are not in the package -->
+                <DockPanel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="5" Margin="0,8,0,0" LastChildFill="True">
+                    <Button x:Name="DownloadButton" DockPanel.Dock="Right" Content="Скачать модель"
+                            Padding="12,3" Click="DownloadButton_Click" Visibility="Collapsed"/>
+                    <ProgressBar x:Name="DownloadBar" DockPanel.Dock="Right" Width="150" Height="14"
+                                 Margin="8,0,0,0" Maximum="100" VerticalAlignment="Center" Visibility="Collapsed"/>
+                    <TextBlock x:Name="ModelStatusText" VerticalAlignment="Center"
+                               TextWrapping="Wrap" Foreground="Gray"/>
+                </DockPanel>
             </Grid>
         </GroupBox>
 

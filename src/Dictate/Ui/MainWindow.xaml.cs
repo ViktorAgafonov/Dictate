@@ -47,6 +47,7 @@ public partial class MainWindow : Window
         _engine.TextUpdated += OnTextUpdated;
         _engine.Stopped += OnEngineStopped;
         _engine.Level += OnLevel;
+        _engine.ModelDownloadProgress += OnModelDownloadProgress;
 
         // The hotkey lives on an invisible helper window so it works in the tray too.
         _hotkeyWindow = new HotkeyWindow();
@@ -77,6 +78,7 @@ public partial class MainWindow : Window
 
         LoadMicList(select: _settings.MicDeviceName);
         LoadSettingsToUi();
+        RefreshModelStatus();
     }
 
     private void Log(string line)
@@ -184,6 +186,91 @@ public partial class MainWindow : Window
         _settings.Save();
         _engine.Configure(_settings);
         StatusText.Text = $"Модель: {model}";
+        RefreshModelStatus();
+    }
+
+    /// <summary>Approximate first-run download size of a model, for the status row.</summary>
+    private static string ApproxModelSize(string model) =>
+        string.Equals(model, TinyAsrModel.Id, StringComparison.OrdinalIgnoreCase) ? "39 MiB" : "231 MiB";
+
+    private static bool IsModelDownloaded(string model)
+    {
+        if (string.Equals(model, TinyAsrModel.Id, StringComparison.OrdinalIgnoreCase))
+            return new TinyAsrModel().IsDownloaded();
+        return new GigaAmV4Int8Model().IsDownloaded();
+    }
+
+    /// <summary>
+    /// Shows whether the selected model's weights are present locally. The
+    /// package ships no weights: the first-run download (~231 MiB / ~39 MiB)
+    /// must be visible to the user before they press "Начать диктовку".
+    /// </summary>
+    private void RefreshModelStatus()
+    {
+        if (_loadingUi || ModelCombo.SelectedItem is not string model)
+            return;
+        if (_engine.IsModelInitializing)
+            return; // the download/load progress UI owns the row right now
+
+        bool downloaded = IsModelDownloaded(model);
+        DownloadBar.Visibility = Visibility.Collapsed;
+        DownloadBar.Value = 0;
+        DownloadButton.Visibility = downloaded ? Visibility.Collapsed : Visibility.Visible;
+        DownloadButton.IsEnabled = true;
+        ModelStatusText.Text = downloaded
+            ? $"Модель {model}: скачана"
+            : $"Модель {model} не скачана (~{ApproxModelSize(model)}). " +
+              "Скачайте кнопкой или начните диктовку — веса скачаются автоматически.";
+        if (!downloaded && !_engine.IsRunning)
+            _tray.SetStatus($"Dictate: модель {model} не скачана (~{ApproxModelSize(model)})");
+    }
+
+    private async void DownloadButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (ModelCombo.SelectedItem is not string model)
+            return;
+        DownloadButton.IsEnabled = false;
+        DownloadBar.Visibility = Visibility.Visible;
+        DownloadBar.Value = 0;
+        ModelStatusText.Text = "Скачивание модели...";
+        _tray.SetStatus("Dictate: скачивание модели...");
+        Log($"Скачивание модели {model} (~{ApproxModelSize(model)})...");
+        try
+        {
+            // Shares the engine's download/load task with a dictation start:
+            // the button and the engine never race on the same model files.
+            await _engine.EnsureTranscriberAsync();
+            RefreshModelStatus();
+        }
+        catch (OperationCanceledException)
+        {
+            Log("Скачивание прервано: выбрана другая модель или настройки.");
+            RefreshModelStatus();
+        }
+        catch (Exception ex)
+        {
+            Log($"Скачивание модели {model} не удалось: {ex.Message}");
+            DownloadBar.Visibility = Visibility.Collapsed;
+            DownloadBar.Value = 0;
+            DownloadButton.IsEnabled = true;
+            ModelStatusText.Text =
+                $"Не удалось скачать модель {model}. Проверьте интернет-соединение и повторите.";
+        }
+        if (!_engine.IsRunning)
+            _tray.SetStatus("Dictate: готов");
+    }
+
+    /// <summary>First-run model download progress (engine thread) → progress bar.</summary>
+    private void OnModelDownloadProgress(string file, int pct)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            DownloadBar.Visibility = Visibility.Visible;
+            DownloadBar.Value = pct;
+            ModelStatusText.Text = $"Скачивание модели: {file} — {pct}%";
+            if (!_engine.IsRunning)
+                _tray.SetStatus($"Dictate: скачивание модели {pct}%");
+        });
     }
 
     private void LanguageCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
@@ -527,6 +614,7 @@ public partial class MainWindow : Window
             _lastPhraseSaved = false;
             _tray.SetStatus("Dictate: готов");
             _tray.SetRecording(false);
+            RefreshModelStatus(); // e.g. the first-run download finished or failed during dictation
         });
     }
 
